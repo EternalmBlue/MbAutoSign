@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 import psutil
 from playwright._impl._driver import compute_driver_executable
+from playwright._impl._errors import TargetClosedError
 from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from mbautosign import cli as signin
@@ -127,25 +128,29 @@ class ReliabilityTests(unittest.TestCase):
         cfg = load_settings(path)
         self.assertEqual((cfg.timeout_ms, cfg.launch_timeout_ms), (120000, 120000))
 
-    def test_scheduler_moves_to_next_day_after_exception_and_does_not_retry(self):
-        cfg = config(self.root)
+    def test_scheduler_retries_worker_exception_then_accepts_completion(self):
+        cfg = config(self.root, retry_delay_seconds=15)
         clock = iter(datetime(2026, 1, day, hour, tzinfo=cfg.timezone) for day, hour in
                      [(1, 8), (1, 9), (1, 10), (2, 9)])
+        elapsed = iter((0, 15))
+        directory = self.root / "schedule"
         stopping = Event()
         attempted = []
 
         def worker(_cfg, _log, stop, day):
             attempted.append(day)
             if len(attempted) == 1:
-                raise RuntimeError("fixture worker failure")
-            stop.set()
+                raise OSError("fixture spawn failure")
+            scheduler.mark_completed(directory, day)
+            if day == "2026-01-02":
+                stop.set()
 
         with patch.object(scheduler, "POLL_SECONDS", 0):
             scheduler.daily_loop(cfg, self.log, stopping, now=lambda: next(clock), worker=worker,
-                                 completions=self.root / "schedule")
-        self.assertEqual(attempted, ["2026-01-01", "2026-01-02"])
-        self.assertFalse(list((self.root / "schedule").glob("*.done")))
-        self.assertEqual(self.log.exception.call_args.args[0], "schedule_iteration_failed")
+                                 elapsed=lambda: next(elapsed), completions=directory)
+        self.assertEqual(attempted, ["2026-01-01", "2026-01-01", "2026-01-02"])
+        self.assertEqual(self.log.exception.call_args.args[0], "worker_execution_failed")
+        self.assertFalse(any(call.args[0] == "schedule_retry_exhausted" for call in self.log.event.call_args_list))
 
     def test_restart_ignores_legacy_dispatch_marker_and_skips_only_confirmed_day(self):
         cfg = config(self.root)
@@ -209,7 +214,7 @@ class ReliabilityTests(unittest.TestCase):
         scheduler.run_worker(cfg, self.log, Event(), "2026-01-02", command=[sys.executable, "-c", "pass"])
         self.assertEqual(self.log.event.call_args.kwargs["exit_code"], 0)
 
-    def test_scheduler_retries_only_explicit_transient_failures_within_limit(self):
+    def test_scheduler_retries_nonzero_timeout_and_unconfirmed_zero_exit_within_limit(self):
         cfg = config(self.root, retry_count=2, retry_delay_seconds=15)
         stop = Event()
         attempts = []
@@ -230,7 +235,7 @@ class ReliabilityTests(unittest.TestCase):
             if day == "2026-01-02":
                 stopping.set()
                 return 0
-            return scheduler.RETRY_EXIT
+            return {0: -11, 15: None, 30: 0}[ticks]
 
         with patch.object(scheduler, "POLL_SECONDS", 0):
             scheduler.daily_loop(cfg, self.log, stop, now=now, elapsed=lambda: ticks,
@@ -239,7 +244,7 @@ class ReliabilityTests(unittest.TestCase):
                                     ("2026-01-01", 30), ("2026-01-02", 0)])
         self.assertIn("schedule_retry_exhausted", [call.args[0] for call in self.log.event.call_args_list])
 
-    def test_scheduler_drops_pending_retry_when_day_changes_or_submission_is_reserved(self):
+    def test_scheduler_rechecks_reserved_day_but_never_retries_across_midnight(self):
         cfg = config(self.root, retry_delay_seconds=15)
         for reserved in (True, False):
             with self.subTest(reserved=reserved):
@@ -265,13 +270,16 @@ class ReliabilityTests(unittest.TestCase):
                         return 0
                     if reserved:
                         scheduler.claim_day(logs / "attempts", day)
-                    return scheduler.RETRY_EXIT
+                        if len(attempts) == 2:
+                            scheduler.mark_completed(logs / "schedule", day)
+                    return 1
 
                 with patch.object(scheduler, "POLL_SECONDS", 0):
                     scheduler.daily_loop(cfg, log, stop, now=now, elapsed=lambda: next(elapsed),
                                          worker=worker, completions=logs / "schedule")
-                self.assertEqual(attempts, ["2026-01-01", "2026-01-02"])
-                event = "schedule_retry_skipped" if reserved else "schedule_retry_expired"
+                expected = ["2026-01-01"] * (2 if reserved else 1) + ["2026-01-02"]
+                self.assertEqual(attempts, expected)
+                event = "schedule_retry_started" if reserved else "schedule_retry_expired"
                 self.assertIn(event, [call.args[0] for call in log.event.call_args_list])
 
     def test_truncated_download_uses_verified_fallback_and_then_reuses_cache(self):
@@ -327,7 +335,7 @@ class ReliabilityTests(unittest.TestCase):
                   log, cache=cache, home_cache=self.root / "missing")),
               patch.object(signin, "sync_playwright") as driver):
             code = signin.run_once(cfg, log=self.log, scheduled_day="2026-01-01")
-            self.assertEqual(code, scheduler.RETRY_EXIT)
+            self.assertEqual(code, 1)
             driver.assert_not_called()
         failures = [call.kwargs for call in self.log.event.call_args_list
                     if call.args[0] == "cloak_download_source_failed"]
@@ -542,16 +550,19 @@ class ReliabilityTests(unittest.TestCase):
                 self.assertEqual([path.name for path in (logs / "schedule").glob("*.done")],
                                  [f"{day}.done"] if completed else [])
 
-    def test_only_confirmed_browser_launch_timeout_can_retry_before_navigation(self):
+    def test_failed_browser_start_never_navigates_and_logs_only_safe_exit_details(self):
         defaults = (ROOT / "packaging" / "config.toml").read_text(encoding="utf-8")
         path = self.root / "config.toml"
         path.write_text(defaults.replace("launch_timeout_ms = 90000", "launch_timeout_ms = 105000"),
                         encoding="utf-8")
         cfg = load_settings(path)
-        for exc, result, retry in (
-            (BrowserTimeout("fixture launch timed out"), "browser_launch_timeout", True),
-            (BrowserError("user data directory is already in use"), "profile_in_use", False),
-            (BrowserError("browser process failed"), "run_failed", False),
+        for exc, result, diagnostics in (
+            (BrowserTimeout("fixture launch timed out"), "browser_launch_timeout", {}),
+            (BrowserError("user data directory is already in use"), "profile_in_use", {}),
+            (BrowserError("<process did exit: exitCode=127, signal=null>"), "browser_launch_failed",
+             {"browser_exit_code": 127}),
+            (TargetClosedError("private-stderr\n[pid=100] <process did exit: exitCode=null, signal=SIGSEGV>"),
+             "browser_closed_during_launch", {"browser_exit_signal": "SIGSEGV"}),
         ):
             with self.subTest(result=result):
                 driver = Mock()
@@ -562,7 +573,7 @@ class ReliabilityTests(unittest.TestCase):
                       patch.object(signin, "inspect_home") as home, patch.object(signin, "restore_login") as login,
                       patch.object(signin, "claim_day") as reserve):
                     code = signin.run_once(cfg, log=self.log, scheduled_day="2026-01-01")
-                    self.assertEqual(code, scheduler.RETRY_EXIT if retry else 1)
+                    self.assertEqual(code, 1)
                     home.assert_not_called()
                     login.assert_not_called()
                     reserve.assert_not_called()
@@ -570,22 +581,23 @@ class ReliabilityTests(unittest.TestCase):
                 row = self.log.event.call_args.kwargs
                 self.assertEqual(row["result"], result)
                 self.assertEqual(row["post_count"], 0)
-                self.assertIs(row.get("retryable", False), retry)
+                self.assertEqual({k: v for k, v in row.items() if k.startswith("browser_exit_")}, diagnostics)
+                self.assertNotIn("private-stderr", str(row))
 
     def test_home_outages_have_safe_diagnostics_without_login_or_submission(self):
         cfg = config(self.root)
         cases = [
-            (503, None, "homepage_failed", None, True),
-            (429, None, "homepage_failed", None, True),
+            (503, None, "homepage_failed", None),
+            (429, None, "homepage_failed", None),
             (None, BrowserError("net::ERR_NAME_NOT_RESOLVED at https://example.invalid/?secret"),
-             "homepage_unreachable", "dns", True),
-            (None, BrowserError("net::ERR_INTERNET_DISCONNECTED"), "homepage_unreachable", "offline", True),
-            (None, BrowserError("net::ERR_CONNECTION_REFUSED"), "homepage_unreachable", "connection", True),
-            (None, BrowserError("net::ERR_TIMED_OUT"), "operation_timed_out", "timeout", True),
-            (None, BrowserTimeout("navigation timeout"), "operation_timed_out", "timeout", True),
-            (None, BrowserError("net::ERR_CERT_AUTHORITY_INVALID"), "homepage_unreachable", "tls", False),
+             "homepage_unreachable", "dns"),
+            (None, BrowserError("net::ERR_INTERNET_DISCONNECTED"), "homepage_unreachable", "offline"),
+            (None, BrowserError("net::ERR_CONNECTION_REFUSED"), "homepage_unreachable", "connection"),
+            (None, BrowserError("net::ERR_TIMED_OUT"), "operation_timed_out", "timeout"),
+            (None, BrowserTimeout("navigation timeout"), "operation_timed_out", "timeout"),
+            (None, BrowserError("net::ERR_CERT_AUTHORITY_INVALID"), "homepage_unreachable", "tls"),
         ]
-        for status, error, outcome, network, retry in cases:
+        for status, error, outcome, network in cases:
             with self.subTest(status=status, network=network):
                 log = runlog.RunLog("test", path=self.root / "events.jsonl", debug=True)
                 page = Mock()
@@ -595,7 +607,7 @@ class ReliabilityTests(unittest.TestCase):
                       patch.object(signin, "restore_login") as login, patch.object(signin, "submit_checkin") as post,
                       patch.object(runlog, "emit_console")):
                     code = signin.run_once(cfg, log=log, scheduled_day="2026-01-01")
-                    self.assertEqual(code, scheduler.RETRY_EXIT if retry else 1)
+                    self.assertEqual(code, 1)
                     login.assert_not_called()
                     post.assert_not_called()
                     page.evaluate.assert_not_called()
@@ -604,11 +616,10 @@ class ReliabilityTests(unittest.TestCase):
                 self.assertEqual(row["result"], outcome)
                 self.assertEqual(row.get("home_status"), status)
                 self.assertEqual(row.get("network_error"), network)
-                self.assertEqual(row["retryable"], retry)
                 self.assertEqual(row["post_count"], 0)
                 self.assertNotIn("secret", recorded)
 
-    def test_login_home_disconnect_can_retry_but_verification_after_login_post_cannot(self):
+    def test_login_home_and_post_login_verification_report_network_failure(self):
         cfg = config(self.root)
         page = Mock()
         page.goto.return_value.status = 468
@@ -616,7 +627,7 @@ class ReliabilityTests(unittest.TestCase):
         context.new_page.return_value.goto.side_effect = BrowserError("net::ERR_CONNECTION_RESET")
         with patch.object(signin, "browser_session", return_value=nullcontext(context)):
             code = signin.run_once(cfg, log=self.log, scheduled_day="2026-01-01")
-        self.assertEqual(code, scheduler.RETRY_EXIT)
+        self.assertEqual(code, 1)
         self.assertEqual(self.log.event.call_args.kwargs["network_error"], "connection")
         context.new_page.return_value.close.assert_called_once()
 
@@ -628,7 +639,8 @@ class ReliabilityTests(unittest.TestCase):
             cfg = config(self.root, username="fixture-user", password="fixture-password")
             code = signin.run_once(cfg, log=self.log, scheduled_day="2026-01-01")
         self.assertEqual(code, 1)
-        self.assertFalse(self.log.event.call_args.kwargs["retryable"])
+        self.assertEqual(self.log.event.call_args.kwargs["network_error"], "connection")
+        self.assertEqual(self.log.event.call_args.kwargs["login_post_count"], 1)
 
     def test_expired_scheduled_date_does_not_reserve_or_submit_next_day(self):
         flow = signin.CheckFlow(self.log, scheduled_day="1900-01-01")
@@ -639,22 +651,26 @@ class ReliabilityTests(unittest.TestCase):
         reserve.assert_not_called()
         page.locator.assert_not_called()
 
-    def test_failed_post_keeps_reservation_disarms_and_never_retries(self):
+    def test_failed_post_can_be_rechecked_without_submitting_twice(self):
         cfg = config(self.root)
-        flow = signin.CheckFlow(self.log)
-        page, cdp = Mock(), Mock()
-        page.locator.return_value.evaluate.side_effect = TimeoutError
-        with patch.object(signin, "claim_day", side_effect=(True, False)):
-            first = signin.submit_checkin(page, cdp, cfg, flow, {"session_state": "signed_in"})
-            next_run = signin.submit_checkin(page, cdp, cfg, signin.CheckFlow(self.log), {"session_state": "signed_in"})
-        self.assertEqual(first["result"], "submission_outcome_unknown")
-        self.assertEqual(next_run["result"], "attempt_already_reserved")
-        first["retryable"] = True  # The reservation is the independent, final retry guard.
-        flow.scheduled_day = "2026-01-01"
-        self.assertEqual(signin.emit_result(flow, first), 1)
-        self.assertFalse(self.log.event.call_args.kwargs["retryable"])
-        page.locator.return_value.evaluate.assert_called_once()
-        self.assertFalse(flow.armed)
+        day = datetime.now(cfg.timezone).date().isoformat()
+        page = Mock()
+        post = page.locator.return_value.evaluate
+        post.side_effect = TimeoutError
+        ready = {"result": "ready", "session_state": "signed_in", "home_status": 200, "post_count": 0}
+        confirmed = {**ready, "result": "already_signed"}
+        completion = scheduler.completion_file(self.root / "schedule", day)
+        with (patch.object(signin, "LOG_DIR", self.root),
+              patch.object(signin, "browser_session", return_value=nullcontext(Mock(pages=[page]))),
+              patch.object(signin, "inspect_home", side_effect=[ready, ready, confirmed])):
+            for result in ("submission_outcome_unknown", "attempt_already_reserved"):
+                self.assertEqual(signin.run_once(cfg, log=self.log, scheduled_day=day), 1)
+                self.assertEqual(self.log.event.call_args.kwargs["result"], result)
+                self.assertFalse(completion.exists())
+            self.assertEqual(signin.run_once(cfg, log=self.log, scheduled_day=day), 0)
+        self.assertTrue(completion.is_file())
+        self.assertTrue((self.root / "attempts" / f"{day}.lock").is_file())
+        post.assert_called_once()
 
 
 if __name__ == "__main__":

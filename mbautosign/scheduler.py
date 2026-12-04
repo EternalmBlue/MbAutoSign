@@ -19,8 +19,6 @@ from .settings import LOG_DIR, ROOT, Settings
 
 RUN_ID_ENV = "MBAUTOSIGN_JOB_ID"
 RUN_DAY_ENV = "MBAUTOSIGN_JOB_DAY"
-# The child opts in only on a known transient failure before any POST could have occurred.
-RETRY_EXIT = 75
 POLL_SECONDS = 15
 
 
@@ -49,6 +47,14 @@ def mark_completed(directory: Path, day: str) -> None:
     except FileExistsError:
         if not marker.is_file():
             raise
+
+
+def is_completed(directory: Path, day: str, log: RunLog) -> bool:
+    try:
+        return completion_file(directory, day).is_file()
+    except OSError as exc:
+        log.exception("schedule_completion_read_failed", exc, day=day)
+        return False
 
 
 def stop_worker(worker: subprocess.Popen, log: RunLog, job_id: str) -> None:
@@ -123,8 +129,7 @@ def run_worker(config: Settings, log: RunLog, stopping: Event, day: str, *,
         while True:
             if (code := worker.poll()) is not None:
                 log.event("worker_finished", level="info" if code == 0 else "warning", job_id=job_id, day=day,
-                          exit_code=code, retryable=code == RETRY_EXIT,
-                          job_elapsed_ms=int((monotonic() - started) * 1000))
+                          exit_code=code, job_elapsed_ms=int((monotonic() - started) * 1000))
                 return code
             remaining = deadline - monotonic()
             if remaining <= 0 or stopping.is_set():
@@ -155,28 +160,30 @@ def daily_loop(config: Settings, log: RunLog, stopping: Event, *, now=None, work
                     pending = None
                 elif elapsed() >= retry_at:
                     pending = None
-                    if completion_file(completions, day).is_file():
-                        log.event("schedule_day_already_completed", day=day)
-                    elif (completions.with_name("attempts") / f"{day}.lock").exists():
-                        log.event("schedule_retry_skipped", day=day, reason="checkin_already_reserved")
-                    else:
-                        attempt = next_attempt
+                    attempt = next_attempt
             if day != last_day and current.time() >= config.scheduled_time:
                 last_day = day
-                if completion_file(completions, day).is_file():
-                    log.event("schedule_day_already_completed", day=day)
-                else:
-                    log.event("schedule_due", day=day)
-                    attempt = 1
+                attempt = 1
             if attempt is not None and not stopping.is_set():
-                if attempt > 1:
+                if is_completed(completions, day, log):
+                    log.event("schedule_day_already_completed", day=day)
+                    continue
+                if attempt == 1:
+                    log.event("schedule_due", day=day)
+                else:
                     log.event("schedule_retry_started", day=day, attempt=attempt)
-                code = worker(config, log, stopping, day)
-                if code == RETRY_EXIT and not stopping.is_set():
+                code = None
+                try:
+                    code = worker(config, log, stopping, day)
+                except Exception as exc:
+                    log.exception("worker_execution_failed", exc, day=day, attempt=attempt)
+                # An exit code (even zero) cannot prove today's check-in was confirmed.
+                # The worker's reservation still protects against sending a duplicate POST.
+                if not stopping.is_set() and not is_completed(completions, day, log):
                     if attempt <= config.retry_count:
                         pending = (day, elapsed() + config.retry_delay_seconds, attempt + 1)
                         log.event("schedule_retry_pending", level="warning", day=day, attempt=attempt + 1,
-                                  delay_seconds=config.retry_delay_seconds)
+                                  delay_seconds=config.retry_delay_seconds, exit_code=code)
                     else:
                         log.event("schedule_retry_exhausted", level="warning", day=day, attempts=attempt)
         except Exception as exc:

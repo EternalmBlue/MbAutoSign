@@ -5,7 +5,7 @@ enable = true # false: sign in once; true: keep running on the daily schedule.
 time = "00:05"
 timezone = "Asia/Shanghai"
 job_timeout_seconds = 600 # Total limit for each scheduled child process.
-retry_count = 2 # Additional attempts for known transient failures before a POST.
+retry_count = 2 # Additional attempts when today's check-in is still unconfirmed.
 retry_delay_seconds = 300
 
 [browser]

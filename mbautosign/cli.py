@@ -12,10 +12,10 @@ from urllib.parse import urljoin
 from filelock import FileLock, Timeout as LockTimeout
 from playwright.sync_api import CDPSession, Error as BrowserError, Page, Route, TimeoutError as BrowserTimeout, sync_playwright
 
-from .cloak_runtime import CloakDownloadUnavailable, CloakError, resolve_cloak
+from .cloak_runtime import CloakError, resolve_cloak
 from .minebbs_login import HOME, home_network_failure, restore_login, session_state, transient_home_status
 from .runlog import RunLog
-from .scheduler import RUN_DAY_ENV, RUN_ID_ENV, RETRY_EXIT, claim_day, mark_completed, watch
+from .scheduler import RUN_DAY_ENV, RUN_ID_ENV, claim_day, mark_completed, watch
 from .settings import LOG_DIR, ConfigError, Settings, load_settings
 
 
@@ -98,8 +98,6 @@ def inspect_home(page: Page, flow: CheckFlow, phase: str = "check_home") -> dict
             if session == "signed_out":
                 state = "login_required"
     details = {"home_status": status, "session_state": session, "post_count": flow.posts, "result": state}
-    if transient_home_status(status):
-        details["retryable"] = True
     flow.log.event("homepage_checked", phase=phase, **details)
     return details
 
@@ -177,7 +175,6 @@ def submit_checkin(page: Page, cdp: CDPSession, config: Settings, flow: CheckFlo
         verified = inspect_home(page, flow, "verify_checkin")
     except Exception as exc:
         details = home_network_failure(exc)
-        details.pop("retryable", None)
         flow.log.exception("checkin_verification_failed", exc, post_count=flow.posts, **details)
         return {**result, "result": "confirmation_missing"}
     confirmed = verified["result"] == "already_signed" and verified["session_state"] == "signed_in"
@@ -223,6 +220,21 @@ def managed_playwright(flow: CheckFlow):
         yield playwright
 
 
+def browser_launch_diagnostics(message: str) -> dict:
+    # Playwright includes the exit status in its launch trace; paths and stderr
+    # can contain private data, so keep only these structured values.
+    details = {}
+    if match := re.search(r"<process did exit: exitCode=(null|-?[0-9]{1,10}), signal=(null|SIG[A-Z0-9]{1,20})>", message):
+        code, exit_signal = match.groups()
+        if code != "null":
+            details["browser_exit_code"] = int(code)
+        if exit_signal != "null":
+            details["browser_exit_signal"] = exit_signal
+    if library := re.search(r"shared libraries: (lib[A-Za-z0-9_.+-]{1,80})", message):
+        details["missing_library"] = library[1]
+    return details
+
+
 def failure(flow: CheckFlow, exc: Exception) -> dict:
     network = home_network_failure(exc) if flow.phase in {"check_home", "verify_login"} else {}
     if flow.reserved:
@@ -239,6 +251,9 @@ def failure(flow: CheckFlow, exc: Exception) -> dict:
         outcome = "playwright_driver_failed"
     elif flow.phase == "launch_browser" and isinstance(exc, BrowserTimeout):
         outcome = "browser_launch_timeout"
+    elif flow.phase == "launch_browser" and isinstance(exc, BrowserError):
+        # TargetClosedError is not exported by Playwright's public Python API.
+        outcome = "browser_closed_during_launch" if type(exc).__name__ == "TargetClosedError" else "browser_launch_failed"
     elif network:
         outcome = "operation_timed_out" if network["network_error"] == "timeout" else "homepage_unreachable"
     elif isinstance(exc, (BrowserTimeout, TimeoutError, LockTimeout)):
@@ -249,23 +264,16 @@ def failure(flow: CheckFlow, exc: Exception) -> dict:
                **network}
     if isinstance(exc, CloakError):
         details["cloak_error"] = str(exc)  # All CloakError messages are fixed local diagnostics.
-    if isinstance(exc, CloakDownloadUnavailable) or outcome == "browser_launch_timeout":
-        details["retryable"] = True
     if flow.phase == "launch_browser" and isinstance(exc, BrowserError):
-        if library := re.search(r"shared libraries: (lib[A-Za-z0-9_.+-]{1,80})", str(exc)):
-            details["missing_library"] = library[1]
+        details.update(browser_launch_diagnostics(str(exc)))
     flow.log.exception("phase_failed", exc, **details)
     return details
 
 
 def emit_result(flow: CheckFlow, result: dict) -> int:
     ok = result["result"] in OK
-    retryable = (not ok and result.get("retryable", False) and not flow.reserved
-                 and flow.posts == 0 and result.get("login_post_count", 0) == 0)
-    if "retryable" in result:
-        result["retryable"] = retryable
     flow.log.event("run_finished", level="info" if ok else "warning", **result)
-    return 0 if ok else RETRY_EXIT if retryable and flow.scheduled_day is not None else 1
+    return 0 if ok else 1
 
 
 def run_once(config: Settings, *, log: RunLog,

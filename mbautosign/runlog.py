@@ -28,6 +28,8 @@ RESULT_MESSAGES = {
     "unexpected_post_response": "签到提交后的响应异常，请到 MineBBS 核对结果。",
     "cloak_unavailable": "签到未完成：无法准备 Cloak Browser，请检查网络或开启调试日志。",
     "browser_launch_timeout": "签到未完成：Cloak Browser 启动超时。",
+    "browser_closed_during_launch": "签到未完成：Cloak Browser 在启动时提前退出。",
+    "browser_launch_failed": "签到未完成：Cloak Browser 无法启动，请查看调试日志。",
     "playwright_driver_failed": "签到未完成：无法启动浏览器驱动，请开启调试日志。",
     "profile_in_use": "签到未完成：浏览器配置正被占用，请关闭占用它的浏览器窗口。",
     "homepage_failed": "签到未完成：MineBBS 首页暂不可用。",
@@ -59,7 +61,8 @@ USER_MESSAGES = {
     "schedule_start_failed": "无法启动定时签到，请开启调试日志查看详情。",
     "schedule_iteration_failed": "定时任务出错，程序仍在运行，请开启调试日志查看详情。",
     "schedule_retry_exhausted": "已用完本轮的重试次数，今天尚未确认签到。",
-    "schedule_retry_skipped": "之前的提交结果未确认，已取消重试。请到 MineBBS 核对。",
+    "worker_execution_failed": "无法运行本次签到任务，请查看调试日志。",
+    "schedule_completion_read_failed": "无法读取签到完成记录，请检查日志目录的权限。",
     "schedule_completion_write_failed": "签到结果已确认，但无法保存完成记录，请检查日志目录的写入权限。",
     "worker_timeout": "签到任务超过总时限，已停止。请到 MineBBS 核对今天是否签到。",
     "worker_cancelled": "正在运行的签到任务已取消。",
@@ -93,7 +96,7 @@ def user_message(event: str, fields: dict) -> str | None:
         return fields["action"]
     if event == "login_phase" and fields.get("phase") == "open_login_overlay":
         return "尚未登录，正在尝试登录 MineBBS。"
-    if event == "worker_finished" and fields.get("exit_code") not in {0, 1, 2, 75, 130}:
+    if event == "worker_finished" and fields.get("exit_code") not in {0, 1, 2, 130}:
         return f"签到进程异常退出（退出码 {fields['exit_code']}），请开启调试日志。"
     return USER_MESSAGES.get(event)
 

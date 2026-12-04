@@ -30,14 +30,14 @@ def transient_home_status(status: int | None) -> bool:
 
 def home_network_failure(exc: Exception) -> dict:
     if isinstance(exc, TimeoutError):
-        return {"network_error": "timeout", "retryable": True}
+        return {"network_error": "timeout"}
     if isinstance(exc, BrowserError):
         match = re.search(r"\bnet::(ERR_[A-Z0-9_]+)\b", str(exc))
         if match:
             code = match[1]
             for category, codes in NETWORK_ERRORS.items():
                 if code in codes:
-                    return {"network_error": category, "network_code": code, "retryable": category != "tls"}
+                    return {"network_error": category, "network_code": code}
     return {}
 
 
@@ -156,8 +156,7 @@ def restore_login(context: BrowserContext, username: str, password: str, timeout
         if log:
             log.event("login_home_checked", home_status=home_status, initial_status=initial_status, session_state=state)
         if home_status != 200:
-            return result("security_check" if state == "security_check" else "homepage_failed",
-                          retryable=transient_home_status(home_status))
+            return result("security_check" if state == "security_check" else "homepage_failed")
         if state == "signed_in":
             return result("already_logged_in")
         if state != "signed_out":

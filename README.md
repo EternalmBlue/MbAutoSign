@@ -28,7 +28,7 @@ Linux 发行包以 Ubuntu 22.04 为构建基线。Cloak Browser 仍需要系统�
 
 ## 定时行为和日志
 
-同一安装目录只运行一个调度器，修改配置后重启。每次尝试由独立子进程执行，`job_timeout_seconds` 默认 600 秒。只有明确尚未尝试发送登录或签到请求时，Cloak 启动超时、临时下载故障或首页断网、DNS 失败、连接超时、HTTP 408/429/5xx 才会自动重试。默认间隔 300 秒、额外重试 2 次，可用 `retry_delay_seconds` 和 `retry_count` 调整。按 Ctrl+C 可停止调度器。
+同一安装目录只运行一个调度器，修改配置后重启。每次尝试由独立子进程执行，`job_timeout_seconds` 默认 600 秒。只要当天还没有确认签到成功，定时任务就会在当天重试，包括浏览器崩溃、站点或登录异常、子进程启动失败或超时。默认间隔 300 秒、额外重试 2 次，可用 `retry_delay_seconds` 和 `retry_count` 调整；跨日不再补跑前一天。按 Ctrl+C 可停止调度器。
 
 只有已登录的首页确认今天已签到，才会写入 `logs/schedule/YYYY-MM-DD.done`。执行失败不会记为完成，当天重启会再次检查。旧版在 `logs/schedule/` 下写的 `.lock` 只代表任务启动过，新版会忽略它。请保留 `logs/attempts/YYYY-MM-DD.lock`：如果当天已经尝试提交但结果不明，再次运行会核对首页，避免重复提交。
 
@@ -40,6 +40,7 @@ Linux 发行包以 Ubuntu 22.04 为构建基线。Cloak Browser 仍需要系统�
 | `homepage_failed` / `homepage_unreachable` | 查看 `home_status` 或 `network_error`，确认论坛和网络可用。 |
 | `cloak_unavailable` | 查看前面的下载源、校验或安装事件。 |
 | `browser_launch_timeout` | Cloak 未在启动限额内就绪，尚未访问论坛。反复出现时可检查本机启动情况和 `browser.launch_timeout_ms`。 |
+| `browser_closed_during_launch` / `browser_launch_failed` | Cloak 启动失败。调试日志会记录 Playwright 能提供的退出码 `browser_exit_code` 或信号 `browser_exit_signal`。 |
 | `profile_in_use` | 关闭占用同一专用配置的浏览器窗口。 |
 | `security_check` / `verification_required` | 站点仍在检测或要求验证，本轮已停止。 |
 | `worker_timeout` | 任务达到总时限；调度器会继续运行。 |
@@ -55,3 +56,7 @@ python -X utf8 signin.py
 ```
 
 离线回归：`python -m unittest discover -s tests -v`。发布工作流在三个原生平台上运行测试并构建 PyInstaller 发行物；推送 `vX.Y.Z` 标签后发布 GitHub Release。也可手动运行工作流，仅构建供下载的 CI 产物。
+
+## Docker 部署
+
+在仓库根目录运行 `docker build -t mbautosign:local .`。镜像基于 Debian 13，包含运行 Cloak 所需的系统库；Cloak 仍由程序在缓存缺失时下载。以只读方式将配置挂载到 `/app/config.toml`，将日志、浏览器配置和 Cloak 缓存分别挂载到 `/app/logs`、`/app/.cloak-profile` 和 `/app/.cloak-bin`。这三个目录需要允许容器用户 `10001:10001` 写入。容器请保持 `browser.headless = true`，建议启用 `--init` 并设置 `--shm-size=1g`。
