@@ -41,7 +41,7 @@ Linux 发行包以 Ubuntu 22.04 为构建基线。Cloak Browser 仍需要系统�
 | `cloak_unavailable` | 查看前面的下载源、校验或安装事件。 |
 | `browser_launch_timeout` | Cloak 未在启动限额内就绪，尚未访问论坛。反复出现时可检查本机启动情况和 `browser.launch_timeout_ms`。 |
 | `browser_closed_during_launch` / `browser_launch_failed` | Cloak 启动失败。调试日志会记录 Playwright 能提供的退出码 `browser_exit_code` 或信号 `browser_exit_signal`。 |
-| `profile_in_use` | 关闭占用同一专用配置的浏览器窗口。 |
+| `profile_in_use` | 关闭占用同一专用配置的浏览器。若容器重建后出现此错误，检查下方的 Docker 说明。 |
 | `security_check` / `verification_required` | 站点仍在检测或要求验证，本轮已停止。 |
 | `worker_timeout` | 任务达到总时限；调度器会继续运行。 |
 | `submission_outcome_unknown` / `confirmation_missing` | 到 MineBBS 网页确认结果；程序不会自动重复提交。 |
@@ -59,4 +59,6 @@ python -X utf8 signin.py
 
 ## Docker 部署
 
-在仓库根目录运行 `docker build -t mbautosign:local .`。镜像基于 Debian 13，包含运行 Cloak 所需的系统库；Cloak 仍由程序在缓存缺失时下载。以只读方式将配置挂载到 `/app/config.toml`，将日志、浏览器配置和 Cloak 缓存分别挂载到 `/app/logs`、`/app/.cloak-profile` 和 `/app/.cloak-bin`。这三个目录需要允许容器用户 `10001:10001` 写入。容器请保持 `browser.headless = true`，建议启用 `--init` 并设置 `--shm-size=1g`。
+在仓库根目录准备 `config.toml`，保持 `browser.headless = true`，确保容器用户 `10001:10001` 能读取配置和写入状态目录。例如在 Linux 上运行 `sudo install -d -o 10001 -g 10001 data/logs data/profile data/cloak-bin` 创建目录，再运行 `docker compose up -d --build`。镜像基于 Debian 13；Cloak 仍由程序在缓存缺失时下载。
+
+Compose 保持固定的 `hostname: mbautosign`。用 `docker run` 时也请为同一份浏览器配置保留固定的 `--hostname`，并启用 `--init --shm-size=1g`。容器崩溃后，若旧容器的主机名已变更，Cloak 可能因配置中的残留锁退出（`profile_in_use`，退出码 21）。确认没有任何浏览器进程或容器使用此配置后，可以将配置目录中的 `SingletonLock`、`SingletonSocket` 和 `SingletonCookie` 符号链接移到备份目录，再重启；保留其余配置以延续登录状态。

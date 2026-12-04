@@ -1,0 +1,19 @@
+services:
+  mbautosign:
+    build: .
+    image: mbautosign:local
+    hostname: mbautosign
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    shm_size: 1gb
+    volumes:
+      - type: bind
+        source: ./config.toml
+        target: /app/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./data/profile:/app/.cloak-profile
+      - ./data/cloak-bin:/app/.cloak-bin
+      - ./data/logs:/app/logs

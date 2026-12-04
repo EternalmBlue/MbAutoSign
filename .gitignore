@@ -1,6 +1,7 @@
 /.cloak-profile/
 /.cloak-bin/
 /logs/
+/data/
 __pycache__/
 *.py[cod]
 /.venv/

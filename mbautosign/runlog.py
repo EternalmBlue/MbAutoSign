@@ -31,7 +31,7 @@ RESULT_MESSAGES = {
     "browser_closed_during_launch": "签到未完成：Cloak Browser 在启动时提前退出。",
     "browser_launch_failed": "签到未完成：Cloak Browser 无法启动，请查看调试日志。",
     "playwright_driver_failed": "签到未完成：无法启动浏览器驱动，请开启调试日志。",
-    "profile_in_use": "签到未完成：浏览器配置正被占用，请关闭占用它的浏览器窗口。",
+    "profile_in_use": "签到未完成：浏览器配置被锁定，请关闭占用它的浏览器，或检查容器是否有残留锁。",
     "homepage_failed": "签到未完成：MineBBS 首页暂不可用。",
     "homepage_unreachable": "签到未完成：无法连接 MineBBS，请检查网络。",
     "operation_timed_out": "签到未完成：页面或浏览器操作超时。",

@@ -237,12 +237,15 @@ def browser_launch_diagnostics(message: str) -> dict:
 
 def failure(flow: CheckFlow, exc: Exception) -> dict:
     network = home_network_failure(exc) if flow.phase in {"check_home", "verify_login"} else {}
+    launch = browser_launch_diagnostics(str(exc)) if flow.phase == "launch_browser" and isinstance(exc, BrowserError) else {}
     if flow.reserved:
         outcome = "submission_outcome_unknown"
     elif flow.phase == "lock_profile" and isinstance(exc, LockTimeout):
         outcome = "profile_in_use"
-    elif flow.phase == "launch_browser" and isinstance(exc, BrowserError) and any(
-        text in str(exc).lower() for text in ("processsingleton", "profile in use", "user data directory is already in use")
+    elif flow.phase == "launch_browser" and isinstance(exc, BrowserError) and (
+        launch.get("browser_exit_code") == 21  # Chromium's CHROME_RESULT_CODE_PROFILE_IN_USE.
+        or any(text in str(exc).lower() for text in
+               ("processsingleton", "profile in use", "user data directory is already in use"))
     ):
         outcome = "profile_in_use"
     elif flow.phase == "resolve_cloak":
@@ -261,11 +264,9 @@ def failure(flow: CheckFlow, exc: Exception) -> dict:
     else:
         outcome = "run_failed"
     details = {"phase": flow.phase, "result": outcome, "post_count": flow.posts, "attempt_reserved": flow.reserved,
-               **network}
+               **network, **launch}
     if isinstance(exc, CloakError):
         details["cloak_error"] = str(exc)  # All CloakError messages are fixed local diagnostics.
-    if flow.phase == "launch_browser" and isinstance(exc, BrowserError):
-        details.update(browser_launch_diagnostics(str(exc)))
     flow.log.exception("phase_failed", exc, **details)
     return details
 

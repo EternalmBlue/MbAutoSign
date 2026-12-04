@@ -559,6 +559,8 @@ class ReliabilityTests(unittest.TestCase):
         for exc, result, diagnostics in (
             (BrowserTimeout("fixture launch timed out"), "browser_launch_timeout", {}),
             (BrowserError("user data directory is already in use"), "profile_in_use", {}),
+            (TargetClosedError("<process did exit: exitCode=21, signal=null>"), "profile_in_use",
+             {"browser_exit_code": 21}),
             (BrowserError("<process did exit: exitCode=127, signal=null>"), "browser_launch_failed",
              {"browser_exit_code": 127}),
             (TargetClosedError("private-stderr\n[pid=100] <process did exit: exitCode=null, signal=SIGSEGV>"),
